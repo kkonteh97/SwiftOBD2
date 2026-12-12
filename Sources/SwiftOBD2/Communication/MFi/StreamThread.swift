@@ -35,6 +35,17 @@ final class StreamThread: Thread, @unchecked Sendable {
         CFRunLoopWakeUp(loop)
     }
 
+    /// Runs `block` on the thread and waits for it. Never call it from the thread itself, or
+    /// after `stop()`.
+    func performAndWait(_ block: @escaping () -> Void) {
+        let done = DispatchSemaphore(value: 0)
+        perform {
+            block()
+            done.signal()
+        }
+        done.wait()
+    }
+
     /// Runs `block` on the thread after `delay` seconds.
     func perform(after delay: TimeInterval, _ block: @escaping () -> Void) {
         perform {

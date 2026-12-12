@@ -212,9 +212,17 @@ public class OBDService: ObservableObject, OBDServiceDelegate, @unchecked Sendab
     /// `0100` + a full command timeout. Repeating that doubles a wait the user is already
     /// sitting through and ends with the same answer — and because a consuming app may
     /// well retry on top of this one, a retry here is never as cheap as it looks.
-    private static func isWorthRetrying(_ error: Error) -> Bool {
+    static func isWorthRetrying(_ error: Error) -> Bool {
         if error is MFiAccessoryError {
             // No declared protocol, or iOS refused the session: the same again immediately.
+            return false
+        }
+        if error is CancellationError {
+            return false
+        }
+        if let communicationError = error as? CommunicationError, case .cancelled = communicationError {
+            // The user disconnected (or a newer connect replaced this one): retrying would start
+            // the connection they just stopped.
             return false
         }
         guard let elmError = error as? ELM327Error else {

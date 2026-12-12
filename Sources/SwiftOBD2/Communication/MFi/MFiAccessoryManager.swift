@@ -1,6 +1,6 @@
 import Foundation
 
-/// Why an MFi connection attempt failed before any ELM327 traffic.
+/// Why an MFi connection attempt or exchange failed before reaching the ELM327.
 public enum MFiAccessoryError: Error, LocalizedError, Equatable {
     /// The app's Info.plist declares no `UISupportedExternalAccessoryProtocols`, so iOS opens no
     /// session. MFi support is off until a release declares the approved strings.
@@ -9,6 +9,9 @@ public enum MFiAccessoryError: Error, LocalizedError, Equatable {
     case noAccessory
     /// iOS refused the session (`EASession` returned nil, or it came without streams).
     case sessionFailed(protocolString: String)
+    /// A command was sent while another was still waiting for its reply. The running one carries
+    /// on; this one can be tried again once it's done.
+    case commandInFlight
 
     public var errorDescription: String? {
         switch self {
@@ -18,6 +21,8 @@ public enum MFiAccessoryError: Error, LocalizedError, Equatable {
             return "No MFi adapter is connected. Pair it in Bluetooth settings, then try again."
         case .sessionFailed:
             return "The MFi adapter refused the connection."
+        case .commandInFlight:
+            return "The MFi adapter is still answering the previous command."
         }
     }
 }
@@ -56,6 +61,9 @@ final class MFiAccessoryManager: NSObject, CommProtocol, StreamDelegate, @unchec
     private var core = MFiLinkCore(isClosed: true)
     private var session: EASession?
     private var connectedID: Int?
+    /// Bumped by every `disconnectPeripheral()`, so a connect that was already under way when the
+    /// user disconnected doesn't install its session afterwards.
+    private var generation = 0
 
     // Main-thread state.
     private var currentWait: AccessoryWait?
@@ -88,6 +96,17 @@ final class MFiAccessoryManager: NSObject, CommProtocol, StreamDelegate, @unchec
 
     deinit {
         if let disconnectObserver { NotificationCenter.default.removeObserver(disconnectObserver) }
+        // Nothing else holds the manager now, so the stream-thread state can be read here. A
+        // disconnect block that ran after the last reference went (it holds the manager weakly)
+        // would have found nothing to close, so close the streams here; their delegate is
+        // unowned and must not outlive the manager.
+        if let session {
+            if Thread.current === thread {
+                Self.closeStreams(of: session)
+            } else {
+                thread.performAndWait { Self.closeStreams(of: session) }
+            }
+        }
         thread.stop()
     }
 
@@ -104,8 +123,9 @@ final class MFiAccessoryManager: NSObject, CommProtocol, StreamDelegate, @unchec
     func connectAsync(timeout: TimeInterval, peripheral: CBPeripheral? = nil) async throws {
         let declared = declaredProtocols()
         guard !declared.isEmpty else { throw MFiAccessoryError.noDeclaredProtocols }
+        let startGeneration = await onStreamThread { $0.generation }
         let selection = try await findAccessory(declared: declared, preferredSerial: preferredSerial(), timeout: timeout)
-        try await openSession(selection)
+        try await openSession(selection, generation: startGeneration)
     }
 
     func sendCommand(_ command: String, retries: Int) async throws -> [String] {
@@ -115,8 +135,9 @@ final class MFiAccessoryManager: NSObject, CommProtocol, StreamDelegate, @unchec
             do {
                 return MFiLinkCore.lines(try await exchange(command))
             } catch {
-                // A link that's gone won't answer a second time.
-                if Self.isLinkLoss(error) { throw error }
+                // A link that's gone won't answer a second time, and a cancelled caller isn't
+                // waiting for one.
+                if Self.isLinkLoss(error) || error is CancellationError { throw error }
                 lastError = error
                 if attempt < attempts { try? await Task.sleep(nanoseconds: 50_000_000) }
             }
@@ -125,19 +146,28 @@ final class MFiAccessoryManager: NSObject, CommProtocol, StreamDelegate, @unchec
     }
 
     func sendMonitorCommand(_ command: String, duration: TimeInterval) async throws -> [String] {
+        try Task.checkCancellation()
         let token = UUID()
-        return try await withCheckedThrowingContinuation { continuation in
-            thread.perform { [weak self] in
-                guard let self, !self.core.isClosed else {
-                    continuation.resume(throwing: CommunicationError.connectionClosed)
-                    return
+        return try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { continuation in
+                thread.perform { [weak self] in
+                    guard let self, !self.core.isClosed else {
+                        continuation.resume(throwing: CommunicationError.connectionClosed)
+                        return
+                    }
+                    self.core.beginMonitor(command, token: token) { continuation.resume(with: $0) }
+                    self.flushOutput()
+                    self.thread.perform(after: duration) { [weak self] in
+                        self?.core.endMonitor(token: token)
+                        self?.flushOutput()
+                    }
                 }
-                self.core.beginMonitor(command, token: token) { continuation.resume(returning: $0) }
-                self.flushOutput()
-                self.thread.perform(after: duration) { [weak self] in
-                    self?.core.endMonitor(token: token)
-                    self?.flushOutput()
-                }
+            }
+        } onCancel: { [weak self] in
+            // Hands over the frames so far and stops the monitor.
+            self?.thread.perform { [weak self] in
+                self?.core.endMonitor(token: token)
+                self?.flushOutput()
             }
         }
     }
@@ -148,7 +178,10 @@ final class MFiAccessoryManager: NSObject, CommProtocol, StreamDelegate, @unchec
             self?.currentWait = nil
         }
         thread.perform { [weak self] in
-            self?.closeSession(CommunicationError.cancelled)
+            guard let self else { return }
+            self.generation += 1
+            self.closeSession(CommunicationError.cancelled)
+            self.connectionState = .disconnected
         }
         connectionState = .disconnected
     }
@@ -227,7 +260,20 @@ final class MFiAccessoryManager: NSObject, CommProtocol, StreamDelegate, @unchec
 
     // MARK: - Session
 
-    private func openSession(_ selection: Selection) async throws {
+    /// Runs `body` on the stream thread and returns its result.
+    private func onStreamThread<T>(_ body: @escaping (MFiAccessoryManager) -> T) async -> T {
+        await withCheckedContinuation { (continuation: CheckedContinuation<T, Never>) in
+            thread.perform { [self] in continuation.resume(returning: body(self)) }
+        }
+    }
+
+    /// Whether a connect that started at `startGeneration` may still install its session: not if a
+    /// disconnect came in since.
+    static func mayInstall(startGeneration: Int, currentGeneration: Int) -> Bool {
+        startGeneration == currentGeneration
+    }
+
+    private func openSession(_ selection: Selection, generation startGeneration: Int) async throws {
         let session = try await MainActor.run { () -> EASession in
             guard let accessory = EAAccessoryManager.shared().connectedAccessories
                 .first(where: { $0.connectionID == selection.accessory.connectionID }) else {
@@ -240,28 +286,43 @@ final class MFiAccessoryManager: NSObject, CommProtocol, StreamDelegate, @unchec
             return session
         }
 
-        await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
+        // Installed and published on the stream thread, after any disconnect sent before it, so a
+        // disconnect during the connect always wins.
+        let installed = await withCheckedContinuation { (continuation: CheckedContinuation<Bool, Never>) in
             thread.perform { [weak self] in
-                guard let self else {
-                    continuation.resume()
+                guard let self,
+                      Self.mayInstall(startGeneration: startGeneration, currentGeneration: self.generation) else {
+                    // Never opened or scheduled: dropping the session closes it.
+                    continuation.resume(returning: false)
                     return
                 }
                 self.closeSession(CommunicationError.cancelled)
                 self.session = session
                 self.connectedID = selection.accessory.connectionID
-                self.core = MFiLinkCore()
+                let core = MFiLinkCore()
+                core.onDrainStarted = { [weak self] token in
+                    self?.thread.perform(after: MFiLinkCore.drainWindow) { [weak self] in
+                        self?.core.endDrain(token: token)
+                        self?.flushOutput()
+                    }
+                }
+                self.core = core
                 for stream in [session.inputStream as Stream?, session.outputStream as Stream?].compactMap({ $0 }) {
                     stream.delegate = self
                     stream.schedule(in: .current, forMode: .default)
                     stream.open()
                 }
-                continuation.resume()
+                self.connectionState = .connectedToAdapter
+                continuation.resume(returning: true)
             }
+        }
+        guard installed else {
+            obdInfo("MFi: disconnected while connecting, session dropped", category: .connection)
+            throw CommunicationError.cancelled
         }
 
         let accessory = selection.accessory
         obdInfo("MFi: connected to \(accessory.name) (\(accessory.modelNumber)) over \"\(selection.protocolString)\"", category: .connection)
-        connectionState = .connectedToAdapter
         obdDelegate?.adapterInfoUpdated(accessory.adapterInfo(protocolString: selection.protocolString))
     }
 
@@ -269,13 +330,18 @@ final class MFiAccessoryManager: NSObject, CommProtocol, StreamDelegate, @unchec
     private func closeSession(_ error: Error) {
         core.close(error)
         guard let session else { return }
+        Self.closeStreams(of: session)
+        self.session = nil
+        connectedID = nil
+    }
+
+    /// Stream thread only: the streams are scheduled on its run loop.
+    private static func closeStreams(of session: EASession) {
         for stream in [session.inputStream as Stream?, session.outputStream as Stream?].compactMap({ $0 }) {
             stream.delegate = nil
             stream.remove(from: .current, forMode: .default)
             stream.close()
         }
-        self.session = nil
-        connectedID = nil
     }
 
     /// Stream thread only.
@@ -289,19 +355,28 @@ final class MFiAccessoryManager: NSObject, CommProtocol, StreamDelegate, @unchec
     // MARK: - Exchange
 
     private func exchange(_ command: String) async throws -> String {
+        try Task.checkCancellation()
         let token = UUID()
         let timeout = responseTimeout
-        return try await withCheckedThrowingContinuation { continuation in
-            thread.perform { [weak self] in
-                guard let self else {
-                    continuation.resume(throwing: CommunicationError.connectionClosed)
-                    return
+        return try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { continuation in
+                thread.perform { [weak self] in
+                    guard let self else {
+                        continuation.resume(throwing: CommunicationError.connectionClosed)
+                        return
+                    }
+                    self.core.beginCommand(command, token: token) { continuation.resume(with: $0) }
+                    self.flushOutput()
+                    self.thread.perform(after: timeout) { [weak self] in
+                        self?.core.timeOut(token: token)
+                        self?.flushOutput()
+                    }
                 }
-                self.core.beginCommand(command, token: token) { continuation.resume(with: $0) }
-                self.flushOutput()
-                self.thread.perform(after: timeout) { [weak self] in
-                    self?.core.timeOut(token: token)
-                }
+            }
+        } onCancel: { [weak self] in
+            self?.thread.perform { [weak self] in
+                self?.core.cancel(token: token)
+                self?.flushOutput()
             }
         }
     }

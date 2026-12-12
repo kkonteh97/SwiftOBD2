@@ -13,10 +13,26 @@ import Foundation
 /// - a deadline fails the command with `CommunicationError.timeout`, a closed link with whatever
 ///   error the owner passes (`connectionClosed` for an end of stream).
 ///
+/// Two rules keep a reply with the command that asked for it:
+/// - **One exchange at a time.** A command or monitor started while another is running is refused
+///   with `MFiAccessoryError.commandInFlight`; the running one is left alone, as the BLE transport
+///   does. The ELM327 would otherwise be interrupted mid-reply.
+/// - **Drain after an abandoned exchange.** A command that timed out or was cancelled, and a
+///   monitor that was stopped, still get a late reply and `>` from the adapter. Until that stray
+///   prompt arrives, or `drainWindow` passes, incoming bytes are thrown away and a new command is
+///   held, then sent. The owner schedules the end of the window through `onDrainStarted`.
+///
 /// Not thread-safe: the owner calls it from one thread only (its stream thread).
 final class MFiLinkCore {
     typealias ResponseHandler = (Result<String, Error>) -> Void
-    typealias MonitorHandler = ([String]) -> Void
+    typealias MonitorHandler = (Result<[String], Error>) -> Void
+
+    /// How long to wait for the stray `>` of an abandoned exchange before sending the next command.
+    static let drainWindow: TimeInterval = 0.3
+
+    /// Called when a drain starts, with the token to pass to `endDrain(token:)` once
+    /// `drainWindow` has passed.
+    var onDrainStarted: ((UUID) -> Void)?
 
     private var outbound: [UInt8] = []
     private var receiveBuffer = ""
@@ -29,6 +45,10 @@ final class MFiLinkCore {
     private var monitorFrames: [String] = []
     private var monitorPartial = ""
 
+    private var drainToken: UUID?
+    /// A command (with its carriage return) waiting for a drain to end.
+    private var heldOutput: String?
+
     /// A closed core fails every new command at once with `connectionClosed`.
     private(set) var isClosed: Bool
 
@@ -39,51 +59,76 @@ final class MFiLinkCore {
     var hasPendingOutput: Bool { !outbound.isEmpty }
     var isAwaitingResponse: Bool { pendingHandler != nil }
     var isMonitoring: Bool { monitorHandler != nil }
+    var isDraining: Bool { drainToken != nil }
+    private var isBusy: Bool { pendingHandler != nil || monitorHandler != nil }
 
     // MARK: Commands
 
-    /// Queues `command` and waits for the reply up to the `>` prompt. A command still waiting is
-    /// failed with `cancelled` first, since its caller would otherwise wait forever.
+    /// Queues `command` and waits for the reply up to the `>` prompt. Refused with
+    /// `commandInFlight` while another command or monitor is running.
     func beginCommand(_ command: String, token: UUID, handler: @escaping ResponseHandler) {
         guard !isClosed else {
             handler(.failure(CommunicationError.connectionClosed))
             return
         }
-        failPending(CommunicationError.cancelled)
-        finishMonitor()
+        guard !isBusy else {
+            handler(.failure(MFiAccessoryError.commandInFlight))
+            return
+        }
         receiveBuffer = ""
         pendingToken = token
         pendingHandler = handler
-        enqueue(command + "\r")
+        send(command + "\r")
     }
 
     /// The deadline for the command started with `token` has passed. Ignored if that command
     /// already finished.
     func timeOut(token: UUID) {
-        guard pendingToken == token else { return }
-        failPending(CommunicationError.timeout)
+        abandon(token: token, error: CommunicationError.timeout)
+    }
+
+    /// The caller of the command started with `token` went away (its task was cancelled). Fails it
+    /// with `CancellationError`. Ignored if that command already finished.
+    func cancel(token: UUID) {
+        abandon(token: token, error: CancellationError())
     }
 
     /// Queues a monitor command (such as `ATMA`) and collects every complete line until
-    /// `endMonitor(token:)`.
+    /// `endMonitor(token:)`. Refused with `commandInFlight` while another exchange is running.
     func beginMonitor(_ command: String, token: UUID, handler: @escaping MonitorHandler) {
         guard !isClosed else {
-            handler([])
+            handler(.failure(CommunicationError.connectionClosed))
             return
         }
-        failPending(CommunicationError.cancelled)
-        finishMonitor()
+        guard !isBusy else {
+            handler(.failure(MFiAccessoryError.commandInFlight))
+            return
+        }
         monitorToken = token
         monitorHandler = handler
-        enqueue(command + "\r")
+        monitorFrames = []
+        monitorPartial = ""
+        send(command + "\r")
     }
 
     /// Ends the monitor started with `token`: hands over the frames and queues a carriage return,
-    /// which stops the ELM327 monitoring. Ignored if that monitor already ended.
+    /// which stops the ELM327 monitoring, then drains its closing prompt. Ignored if that monitor
+    /// already ended.
     func endMonitor(token: UUID) {
         guard monitorToken == token, monitorHandler != nil else { return }
+        let wasSent = heldOutput == nil
+        heldOutput = nil
         finishMonitor()
+        guard wasSent else { return }
         enqueue("\r")
+        startDrain()
+    }
+
+    /// The drain started with `token` has run its window: sends a held command. Ignored if that
+    /// drain already ended.
+    func endDrain(token: UUID) {
+        guard drainToken == token else { return }
+        finishDrain()
     }
 
     // MARK: Input
@@ -91,6 +136,13 @@ final class MFiLinkCore {
     func receive(_ bytes: [UInt8]) {
         guard !bytes.isEmpty, !isClosed else { return }
         let chunk = String(decoding: bytes, as: UTF8.self)
+
+        if drainToken != nil {
+            // The abandoned exchange's tail, up to and including its prompt, is thrown away. Nothing
+            // after the prompt was asked for: a held command is only queued now.
+            if chunk.contains(">") { finishDrain() }
+            return
+        }
 
         if monitorHandler != nil {
             monitorPartial += chunk
@@ -139,13 +191,16 @@ final class MFiLinkCore {
         isClosed = true
         outbound.removeAll()
         receiveBuffer = ""
+        drainToken = nil
+        heldOutput = nil
         failPending(error)
         finishMonitor()
     }
 
     // MARK: Helpers
 
-    /// The lines of an ELM327 reply, without blank lines and the `>` prompt.
+    /// The lines of an ELM327 reply, without blank lines and without the `>` prompt, including a
+    /// prompt some adapters put straight after the last line ("OK>", "41 0D 32>").
     static func lines(_ raw: String) -> [String] {
         cleaned(raw.components(separatedBy: lineBreaks))
     }
@@ -153,8 +208,42 @@ final class MFiLinkCore {
     private static let lineBreaks = CharacterSet(charactersIn: "\r\n")
 
     private static func cleaned(_ parts: [String]) -> [String] {
-        parts.map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
-            .filter { !$0.isEmpty && $0 != ">" }
+        parts.map { $0.replacingOccurrences(of: ">", with: "").trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { !$0.isEmpty }
+    }
+
+    /// Queues `output`, or holds it while a drain is running.
+    private func send(_ output: String) {
+        if drainToken != nil {
+            heldOutput = output
+        } else {
+            enqueue(output)
+        }
+    }
+
+    private func abandon(token: UUID, error: Error) {
+        guard pendingToken == token else { return }
+        // A command still held never reached the adapter, so nothing will come back for it.
+        let wasSent = heldOutput == nil
+        heldOutput = nil
+        failPending(error)
+        if wasSent { startDrain() }
+    }
+
+    private func startDrain() {
+        let token = UUID()
+        drainToken = token
+        receiveBuffer = ""
+        onDrainStarted?(token)
+    }
+
+    private func finishDrain() {
+        drainToken = nil
+        receiveBuffer = ""
+        if let held = heldOutput {
+            heldOutput = nil
+            enqueue(held)
+        }
     }
 
     private func failPending(_ error: Error) {
@@ -171,6 +260,6 @@ final class MFiLinkCore {
         monitorToken = nil
         monitorFrames = []
         monitorPartial = ""
-        handler(frames)
+        handler(.success(frames))
     }
 }

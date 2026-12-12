@@ -5,26 +5,17 @@ import ExternalAccessory
 
 // MARK: - Protocol strings
 
-/// The ExternalAccessory protocol strings of the Apple MFi OBD adapters.
+/// The ExternalAccessory protocol strings the app may open.
 ///
 /// iOS only opens an `EASession` for a protocol string the app lists in its Info.plist under
-/// `UISupportedExternalAccessoryProtocols`. That list is the source of truth for which adapters
-/// the app talks to, and its order is the order of preference: `declared(in:)` reads it. The
-/// constants here are for the app's own use (labels, analytics); nothing connects through a
-/// string that isn't declared.
+/// `UISupportedExternalAccessoryProtocols`. That list is the only source of the strings, and its
+/// order is the order of preference: `declared(in:)` reads it. The library names no adapter.
 ///
 /// Add a string to the Info.plist only once the adapter maker has added the app to its Apple MFi
 /// Product Plan, and only in a release whose App Review notes carry the Product Plan ID: App
-/// Review rejects a declared protocol it can't match to a plan.
+/// Review rejects a declared protocol it can't match to a plan. Strings match character for
+/// character, so copy each from the maker's parameters document, not from an email.
 public enum MFiProtocol {
-    /// OBD Solutions, OBDLink MX+ (Product Plan 221699-0001).
-    public static let obdLink = "com.obdlink"
-    /// Vgate, vLinker FS and vLinker MS (Product Plans 649626-099130, 649626-112572), as Vgate's
-    /// parameters file `BT_WIFI_PARA_20240924` gives it. Vgate support's emails wrote it with a space
-    /// after the dot; the file has none. Strings match character for character, so check it against
-    /// what the adapter reports before declaring it.
-    public static let vgate = "com.vgatemall"
-
     public static let infoPlistKey = "UISupportedExternalAccessoryProtocols"
 
     /// The protocol strings the app declares, in its Info.plist order. Empty while the app declares

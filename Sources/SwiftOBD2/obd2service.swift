@@ -6,6 +6,9 @@ public enum ConnectionType: String, CaseIterable {
     case bluetooth = "Bluetooth"
     case wifi = "Wi-Fi"
     case serial = "USB Serial"
+    /// Apple MFi adapters over Bluetooth Classic (ExternalAccessory), iOS only. Connects only
+    /// once the app's Info.plist declares the adapter's protocol string (`MFiProtocol`).
+    case bluetoothMFi = "Bluetooth MFi"
 }
 
 public protocol OBDServiceDelegate: AnyObject {
@@ -55,6 +58,12 @@ public class ConfigurationService: @unchecked Sendable {
     public var serialPath: String {
         get { UserDefaults.standard.string(forKey: "serialPath") ?? "" }
         set { UserDefaults.standard.set(newValue, forKey: "serialPath") }
+    }
+    /// The serial number of the MFi adapter the user chose. With several connected, the MFi
+    /// transport opens this one; nil or absent, the first in the Info.plist protocol order.
+    public var mfiAccessorySerial: String? {
+        get { UserDefaults.standard.string(forKey: "mfiAccessorySerial") }
+        set { UserDefaults.standard.set(newValue, forKey: "mfiAccessorySerial") }
     }
     public var serialVerboseLogging: Bool {
         get { UserDefaults.standard.bool(forKey: "serialVerboseLogging") }
@@ -126,6 +135,8 @@ public class OBDService: ObservableObject, OBDServiceDelegate, @unchecked Sendab
             #else
             elm327 = ELM327(comm: MacSerialManager())
             #endif
+        case .bluetoothMFi:
+            elm327 = ELM327(comm: Self.makeMFiTransport())
         }
 #endif
         elm327.obdDelegate = self
@@ -202,6 +213,10 @@ public class OBDService: ObservableObject, OBDServiceDelegate, @unchecked Sendab
     /// sitting through and ends with the same answer — and because a consuming app may
     /// well retry on top of this one, a retry here is never as cheap as it looks.
     private static func isWorthRetrying(_ error: Error) -> Bool {
+        if error is MFiAccessoryError {
+            // No declared protocol, or iOS refused the session: the same again immediately.
+            return false
+        }
         guard let elmError = error as? ELM327Error else {
             // Transport-level errors (BLE/WiFi/serial) are the transient case this exists for.
             return true
@@ -248,6 +263,8 @@ public class OBDService: ObservableObject, OBDServiceDelegate, @unchecked Sendab
                 if scanError == .peripheralNotFound || scanError == .scanTimeout {
                     throw OBDServiceError.noAdapterFound
                 }
+            } else if let mfiError = error as? MFiAccessoryError, mfiError == .noAccessory {
+                throw OBDServiceError.noAdapterFound
             }
 
             throw OBDServiceError.adapterConnectionFailed(underlyingError: error) // Propagate
@@ -283,6 +300,17 @@ public class OBDService: ObservableObject, OBDServiceDelegate, @unchecked Sendab
         try await elm327.switchProtocol(proto)
     }
 
+    /// The MFi transport on iOS. ExternalAccessory has no Bluetooth Classic sessions on macOS, so
+    /// there the type falls back to Bluetooth LE.
+    private static func makeMFiTransport() -> CommProtocol {
+        #if os(iOS)
+        return MFiAccessoryManager()
+        #else
+        obdWarning("Bluetooth MFi is iOS only; using Bluetooth LE", category: .connection)
+        return BLEManager()
+        #endif
+    }
+
     /// Switches the active connection type (between Bluetooth and Wi-Fi).
     ///
     /// - Parameter connectionType: The new desired connection type.
@@ -305,6 +333,8 @@ public class OBDService: ObservableObject, OBDServiceDelegate, @unchecked Sendab
             #else
             elm327 = ELM327(comm: MacSerialManager())
             #endif
+        case .bluetoothMFi:
+            elm327 = ELM327(comm: Self.makeMFiTransport())
         }
         elm327.obdDelegate = self
     }

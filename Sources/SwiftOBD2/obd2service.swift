@@ -81,6 +81,14 @@ public class OBDService: ObservableObject, OBDServiceDelegate {
         elm327.obdDelegate = self
     }
 
+    /// Creates a service around an existing adapter object, so tests can
+    /// supply their own transport.
+    init(connectionType: ConnectionType, elm327: ELM327) {
+        self.connectionType = connectionType
+        self.elm327 = elm327
+        elm327.obdDelegate = self
+    }
+
     // MARK: - Connection Handling
 
     public func connectionStateChanged(state: ConnectionState) {
@@ -230,7 +238,10 @@ public class OBDService: ObservableObject, OBDServiceDelegate {
             guard let responseData = try elm327.canProtocol?.parse(response).first?.data else {
                 return .failure(.noData)
             }
-            return command.properties.decode(data: responseData.dropFirst())
+            // parse() has already removed the service byte and decode() removes
+            // the PID byte, so pass the data as-is, like getStatus() and
+            // requestPIDs() do. An extra dropFirst() here lost the first data byte.
+            return command.properties.decode(data: responseData)
         } catch {
             throw OBDServiceError.commandFailed(command: command.properties.command, error: error)
         }

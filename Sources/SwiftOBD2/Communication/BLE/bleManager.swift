@@ -54,6 +54,20 @@ enum BLEConstants {
     static let maxBufferSize = 1024
     static let bluetoothPowerOnTimeout: TimeInterval = 30.0
     static let pollingInterval: UInt64 = 100_000_000 // 100ms in nanoseconds
+
+    /// Identifies this central to CoreBluetooth across process launches.
+    ///
+    /// Supplying it is what opts the host app into state preservation and restoration:
+    /// iOS remembers the central's connections and relaunches the app in the background
+    /// when a previously connected peripheral reappears, delivering
+    /// `centralManager(_:willRestoreState:)` before any other delegate callback. Without
+    /// it, an app the system has suspended or terminated simply never wakes for the
+    /// dongle, and a drive that starts before the app is opened is not recorded at all.
+    ///
+    /// Must stay stable: changing it orphans whatever the system has already preserved.
+    /// The host app also needs the `bluetooth-central` background mode, which
+    /// EvmetricsOBD already declares.
+    static let centralRestoreIdentifier = "com.swiftobd2.central.restore"
 }
 
 class BLEManager: NSObject, CommProtocol, BLEPeripheralManagerDelegate {
@@ -98,15 +112,12 @@ class BLEManager: NSObject, CommProtocol, BLEPeripheralManagerDelegate {
         super.init()
         // Use background queue for better performance, but dispatch UI updates to main queue
         let bleQueue = DispatchQueue(label: "com.swiftobd2.ble", qos: .userInitiated)
-        
-        centralManager = CBCentralManager(
-            delegate: self,
-            queue: bleQueue,
-            options: [
-                CBCentralManagerOptionShowPowerAlertKey: true,
-            ]
-        )
 
+        // Components first, central manager second. With a restore identifier the system
+        // delivers `willRestoreState` as the very first delegate callback, right after the
+        // central is created, and that handler reaches straight into `peripheralManager`.
+        // These are implicitly-unwrapped, so creating the central ahead of them (as this
+        // did) would crash on a restore launch.
         messageProcessor = BLEMessageProcessor()
         characteristicHandler = BLECharacteristicHandler(messageProcessor: messageProcessor)
         peripheralManager = BLEPeripheralManager(characteristicHandler: characteristicHandler)
@@ -117,6 +128,15 @@ class BLEManager: NSObject, CommProtocol, BLEPeripheralManagerDelegate {
                 self?.obdDelegate?.adapterInfoUpdated(info)
             }
         }
+
+        centralManager = CBCentralManager(
+            delegate: self,
+            queue: bleQueue,
+            options: [
+                CBCentralManagerOptionShowPowerAlertKey: true,
+                CBCentralManagerOptionRestoreIdentifierKey: BLEConstants.centralRestoreIdentifier,
+            ]
+        )
     }
 
     // MARK: - Central Manager Control Methods
@@ -191,8 +211,16 @@ class BLEManager: NSObject, CommProtocol, BLEPeripheralManagerDelegate {
         // Snapshot on the BLE queue (where the scanner mutates the array) so the
         // main-queue delegate call doesn't read it mid-mutation.
         let found = peripheralScanner.foundPeripherals
+        // The firmware's own name for the dongle. `peripheral.name` can't stand in for it:
+        // it switches to the GAP device name once iOS has read that, and the two often differ.
+        let advertised = (advertisementData[CBAdvertisementDataLocalNameKey] as? String)?
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        let identifier = peripheral.identifier
         DispatchQueue.main.async {
             self.obdDelegate?.peripheralsUpdated(found)
+            if let advertised, !advertised.isEmpty {
+                self.obdDelegate?.advertisedNameUpdated(advertised, for: identifier)
+            }
         }
     }
 
@@ -244,6 +272,49 @@ class BLEManager: NSObject, CommProtocol, BLEPeripheralManagerDelegate {
 
     func connectionEventDidOccur(_: CBCentralManager, event: CBConnectionEvent, peripheral _: CBPeripheral) {
         obdError("Unexpected connection event: \(event.rawValue)", category: .bluetooth)
+    }
+
+    /// Reattach to whatever CoreBluetooth was holding for us in a previous process.
+    ///
+    /// Called when iOS relaunches the app in the background because a preserved
+    /// connection came back, and also on an ordinary launch when the system still holds
+    /// state for this central. It arrives before `centralManagerDidUpdateState`, so the
+    /// central is not necessarily powered on yet; all this does is re-adopt the objects,
+    /// and the normal state machine takes over from there.
+    ///
+    /// Restored peripherals are the same `CBPeripheral` instances the system had, but
+    /// their delegates are not restored, so anything already connected has to be handed
+    /// back to `peripheralManager` to re-attach the delegate and rediscover services.
+    /// A peripheral still mid-connect is tracked as pending instead, so a later
+    /// disconnect has something to cancel.
+    func didRestoreState(_: CBCentralManager, restored: [CBPeripheral]) {
+        guard !restored.isEmpty else {
+            obdDebug("Bluetooth restore: nothing preserved", category: .bluetooth)
+            return
+        }
+
+        if let connected = restored.first(where: { $0.state == .connected }) {
+            obdInfo("Bluetooth restore: resuming \(connected.name ?? "Unnamed")", category: .bluetooth)
+            pendingConnectPeripheral = nil
+            // Re-attaches the delegate and rediscovers services, exactly as didConnect
+            // does, so characteristics set up and the ELM327 session resumes through the
+            // existing path rather than a parallel one.
+            peripheralManager.setPeripheral(connected)
+            return
+        }
+
+        if let connecting = restored.first(where: { $0.state == .connecting }) {
+            obdInfo("Bluetooth restore: connect still in flight to \(connecting.name ?? "Unnamed")",
+                    category: .bluetooth)
+            pendingConnectPeripheral = connecting
+            let oldState = connectionState
+            connectionState = .connecting
+            OBDLogger.shared.logConnectionChange(from: oldState, to: connectionState)
+            return
+        }
+
+        obdDebug("Bluetooth restore: \(restored.count) peripheral(s), none connected",
+                 category: .bluetooth)
     }
 
     // MARK: - Async Methods
@@ -360,23 +431,52 @@ class BLEManager: NSObject, CommProtocol, BLEPeripheralManagerDelegate {
     ///     `BLEManagerError.peripheralNotConnected` if the peripheral is not connected.
     ///     `BLEManagerError.timeout` if the operation times out.
     ///     `BLEManagerError.unknownError` if an unknown error occurs.
-    func sendCommand(_ command: String, retries _: Int = 3) async throws -> [String] {
+    func sendCommand(_ command: String, retries: Int = 3) async throws -> [String] {
         guard let peripheral = peripheralManager.connectedPeripheral else {
             obdError("Missing peripheral or ECU characteristic", category: .bluetooth)
             throw BLEManagerError.missingPeripheralOrCharacteristic
         }
 
-        obdDebug("Sending command: \(command)", category: .communication)
-
-        do {
-            try characteristicHandler.writeCommand(command, to: peripheral)
-            let response = try await messageProcessor.waitForResponse(timeout: BLEConstants.defaultTimeout)
-            obdDebug("Command response: \(response.joined(separator: " | "))", category: .communication)
-            return response
-        } catch {
-            obdError("Command failed: \(command) - \(error.localizedDescription)", category: .communication)
-            throw error
+        // `retries` used to be discarded here (`retries _: Int`), so every BLE command
+        // was single-shot regardless of what the caller asked for — a dropped/timed-out
+        // response just failed instead of getting a second attempt. The WiFi transport
+        // always honored retries, so the same vehicle behaved differently per transport:
+        // K-line detection (ISO 9141 / KWP 5-baud init takes 5-10 s inside the ELM327
+        // while it prints "SEARCHING...") could never fit BLE's single 3 s window.
+        let attempts = max(1, retries)
+        for attempt in 1...attempts {
+            obdDebug(attempt == 1 ? "Sending command: \(command)"
+                                  : "Sending command: \(command) (attempt \(attempt)/\(attempts))",
+                     category: .communication)
+            do {
+                try characteristicHandler.writeCommand(command, to: peripheral)
+                let response = try await messageProcessor.waitForResponse(timeout: BLEConstants.defaultTimeout)
+                obdDebug("Command response: \(response.joined(separator: " | "))", category: .communication)
+                return response
+            } catch {
+                // NO DATA is a routine reply (module asleep, unsupported PID), not a
+                // transport failure — keep it at debug so a parked car polling its
+                // ignition probe doesn't flood the console with error-level lines.
+                // It's also a definitive answer rather than a dropped response, so
+                // retrying it wouldn't change the outcome.
+                if case BLEManagerError.noData = error {
+                    obdDebug("No data: \(command)", category: .communication)
+                    throw error
+                }
+                guard attempt < attempts else {
+                    obdError("Command failed: \(command) - \(error.localizedDescription)", category: .communication)
+                    throw error
+                }
+                obdDebug("Retrying after error (attempt \(attempt)/\(attempts)): \(command) - \(error.localizedDescription)",
+                         category: .communication)
+                // `try`, not `try?`: swallowing the CancellationError here meant a user
+                // disconnect landing during the backoff still issued the next attempt
+                // against a link that is on its way down.
+                try await Task.sleep(nanoseconds: UInt64(BLEConstants.retryDelay * 1_000_000_000))
+            }
         }
+        // Unreachable — the loop above always returns or throws on its last iteration.
+        throw BLEManagerError.timeout
     }
 
     func sendMonitorCommand(_ command: String, duration: TimeInterval) async throws -> [String] {
@@ -460,6 +560,13 @@ extension BLEManager: CBCentralManagerDelegate {
         didUpdateState(central)
     }
 
+    /// Must be implemented for state restoration to work at all: CoreBluetooth only
+    /// preserves a central's state if its delegate responds to this.
+    func centralManager(_ central: CBCentralManager, willRestoreState dict: [String: Any]) {
+        let restored = dict[CBCentralManagerRestoredStatePeripheralsKey] as? [CBPeripheral] ?? []
+        didRestoreState(central, restored: restored)
+    }
+
     func centralManager(_ central: CBCentralManager, didFailToConnect peripheral: CBPeripheral, error: Error?) {
         didFailToConnect(central, peripheral: peripheral, error: error)
     }
@@ -469,7 +576,7 @@ extension BLEManager: CBCentralManagerDelegate {
     }
 }
 
-enum BLEManagerError: Error, CustomStringConvertible {
+enum BLEManagerError: Error, CustomStringConvertible, LocalizedError {
     case missingPeripheralOrCharacteristic
     case unknownCharacteristic
     case scanTimeout
@@ -520,4 +627,8 @@ enum BLEManagerError: Error, CustomStringConvertible {
             return "Error: Connection already active or in progress. Please disconnect before attempting a new connection."
         }
     }
+
+    // Route localizedDescription through `description` so logs show the human message
+    // ("Error: No Data") instead of the bridged-NSError fallback ("… error 5.").
+    var errorDescription: String? { description }
 }

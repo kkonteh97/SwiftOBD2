@@ -6,18 +6,23 @@ public enum ConnectionType: String, CaseIterable {
     case bluetooth = "Bluetooth"
     case wifi = "Wi-Fi"
     case serial = "USB Serial"
+    /// Apple MFi adapters over Bluetooth Classic (ExternalAccessory), iOS only. Connects only
+    /// once the app's Info.plist declares the adapter's protocol string (`MFiProtocol`).
+    case bluetoothMFi = "Bluetooth MFi"
 }
 
 public protocol OBDServiceDelegate: AnyObject {
     func connectionStateChanged(state: ConnectionState)
     func peripheralsUpdated(_ peripherals: [CBPeripheral])
     func adapterInfoUpdated(_ info: [String: String])
+    func advertisedNameUpdated(_ name: String, for identifier: UUID)
     func logMessage(_ message: String)
 }
 
 extension OBDServiceDelegate {
     public func peripheralsUpdated(_ peripherals: [CBPeripheral]) {}
     public func adapterInfoUpdated(_ info: [String: String]) {}
+    public func advertisedNameUpdated(_ name: String, for identifier: UUID) {}
     public func logMessage(_ message: String) {}
 }
 
@@ -54,6 +59,12 @@ public class ConfigurationService: @unchecked Sendable {
         get { UserDefaults.standard.string(forKey: "serialPath") ?? "" }
         set { UserDefaults.standard.set(newValue, forKey: "serialPath") }
     }
+    /// The serial number of the MFi adapter the user chose. With several connected, the MFi
+    /// transport opens this one; nil or absent, the first in the Info.plist protocol order.
+    public var mfiAccessorySerial: String? {
+        get { UserDefaults.standard.string(forKey: "mfiAccessorySerial") }
+        set { UserDefaults.standard.set(newValue, forKey: "mfiAccessorySerial") }
+    }
     public var serialVerboseLogging: Bool {
         get { UserDefaults.standard.bool(forKey: "serialVerboseLogging") }
         set { UserDefaults.standard.set(newValue, forKey: "serialVerboseLogging") }
@@ -83,6 +94,11 @@ public class OBDService: ObservableObject, OBDServiceDelegate, @unchecked Sendab
     public var onPeripheralsUpdated: (([CBPeripheral]) -> Void)?
     public var onScanningChanged: ((Bool) -> Void)?
     public var onAdapterInfoUpdated: (([String: String]) -> Void)?
+    /// The local name a Bluetooth dongle advertises, per peripheral, on each discovery.
+    /// `CBPeripheral.name` prefers the GAP device name once iOS has read it, and many
+    /// dongles set the two differently, so it can flip between two names for one dongle.
+    /// The advertised name is fixed by the firmware.
+    public var onAdvertisedNameUpdated: ((UUID, String) -> Void)?
     public var onLog: ((String) -> Void)?
     @Published public var connectionType: ConnectionType {
         didSet {
@@ -119,6 +135,8 @@ public class OBDService: ObservableObject, OBDServiceDelegate, @unchecked Sendab
             #else
             elm327 = ELM327(comm: MacSerialManager())
             #endif
+        case .bluetoothMFi:
+            elm327 = ELM327(comm: Self.makeMFiTransport())
         }
 #endif
         elm327.obdDelegate = self
@@ -153,6 +171,12 @@ public class OBDService: ObservableObject, OBDServiceDelegate, @unchecked Sendab
         }
     }
 
+    public func advertisedNameUpdated(_ name: String, for identifier: UUID) {
+        DispatchQueue.main.async {
+            self.onAdvertisedNameUpdated?(identifier, name)
+        }
+    }
+
     public func logMessage(_ message: String) {
         DispatchQueue.main.async {
             self.onLog?(message)
@@ -165,16 +189,67 @@ public class OBDService: ObservableObject, OBDServiceDelegate, @unchecked Sendab
     /// - Returns: Information about the connected vehicle (`OBDInfo`).
     /// - Throws: Errors that might occur during the connection process.
     public func startConnection(preferedProtocol: PROTOCOL? = nil, timeout: TimeInterval = 7, peripheral: CBPeripheral? = nil) async throws -> OBDInfo {
+        do {
+            return try await attemptConnection(preferedProtocol: preferedProtocol, timeout: timeout, peripheral: peripheral)
+        } catch OBDServiceError.adapterConnectionFailed(let underlying) where Self.isWorthRetrying(underlying) {
+            // A transient link drop mid-handshake (the adapter/port still settling
+            // right after open) is common on the very first connect and otherwise
+            // forces the user to manually retry — one clean retry here covers it.
+            obdWarning("Connection attempt failed — retrying once", category: .connection)
+            elm327.stopConnection()
+            return try await attemptConnection(preferedProtocol: preferedProtocol, timeout: timeout, peripheral: peripheral)
+        }
+        // .noAdapterFound already waited out a full BLE scan timeout — retrying
+        // immediately would just double that wait for no benefit, so it propagates as-is.
+    }
+
+    /// Which handshake failures are worth one immediate retry.
+    ///
+    /// A transport that dropped while the adapter or port was still settling usually
+    /// succeeds on the second try and costs a second or two to find out. A vehicle-level
+    /// failure does not: `noProtocolFound` has already paid for the ELM327's own ATSP0
+    /// auto-search *plus* a full 12-protocol manual sweep, each miss costing `ATSPn` +
+    /// `0100` + a full command timeout. Repeating that doubles a wait the user is already
+    /// sitting through and ends with the same answer — and because a consuming app may
+    /// well retry on top of this one, a retry here is never as cheap as it looks.
+    static func isWorthRetrying(_ error: Error) -> Bool {
+        if error is MFiAccessoryError {
+            // No declared protocol, or iOS refused the session: the same again immediately.
+            return false
+        }
+        if error is CancellationError {
+            return false
+        }
+        if let communicationError = error as? CommunicationError, case .cancelled = communicationError {
+            // The user disconnected (or a newer connect replaced this one): retrying would start
+            // the connection they just stopped.
+            return false
+        }
+        guard let elmError = error as? ELM327Error else {
+            // Transport-level errors (BLE/WiFi/serial) are the transient case this exists for.
+            return true
+        }
+        switch elmError {
+        case .noProtocolFound, .invalidProtocol, .ignitionOff, .invalidResponse:
+            // The vehicle answered (or definitively didn't) — asking again changes nothing.
+            return false
+        case .adapterInitializationFailed, .connectionFailed, .timeout, .unknownError:
+            // The link itself faltered; this is the drop a second attempt recovers from.
+            return true
+        }
+    }
+
+    private func attemptConnection(preferedProtocol: PROTOCOL?, timeout: TimeInterval, peripheral: CBPeripheral?) async throws -> OBDInfo {
         let startTime = CFAbsoluteTimeGetCurrent()
         obdInfo("Starting connection with timeout: \(timeout)s", category: .connection)
 
         do {
             obdDebug("Connecting to adapter...", category: .connection)
             try await elm327.connectToAdapter(timeout: timeout, peripheral: peripheral)
-            
+
             obdDebug("Initializing adapter...", category: .connection)
             try await elm327.adapterInitialization()
-            
+
             obdDebug("Initializing vehicle connection...", category: .connection)
             let vehicleInfo = try await initializeVehicle(preferedProtocol)
 
@@ -187,7 +262,7 @@ public class OBDService: ObservableObject, OBDServiceDelegate, @unchecked Sendab
             let duration = CFAbsoluteTimeGetCurrent() - startTime
             OBDLogger.shared.logPerformance("Connection failed", duration: duration, success: false)
             obdError("Connection failed: \(error.localizedDescription)", category: .connection)
-            
+
             if let bleError = error as? BLEManagerError {
                 if bleError == .peripheralNotFound || bleError == .scanTimeout {
                     throw OBDServiceError.noAdapterFound
@@ -196,8 +271,10 @@ public class OBDService: ObservableObject, OBDServiceDelegate, @unchecked Sendab
                 if scanError == .peripheralNotFound || scanError == .scanTimeout {
                     throw OBDServiceError.noAdapterFound
                 }
+            } else if let mfiError = error as? MFiAccessoryError, mfiError == .noAccessory {
+                throw OBDServiceError.noAdapterFound
             }
-            
+
             throw OBDServiceError.adapterConnectionFailed(underlyingError: error) // Propagate
         }
     }
@@ -231,6 +308,17 @@ public class OBDService: ObservableObject, OBDServiceDelegate, @unchecked Sendab
         try await elm327.switchProtocol(proto)
     }
 
+    /// The MFi transport on iOS. ExternalAccessory has no Bluetooth Classic sessions on macOS, so
+    /// there the type falls back to Bluetooth LE.
+    private static func makeMFiTransport() -> CommProtocol {
+        #if os(iOS)
+        return MFiAccessoryManager()
+        #else
+        obdWarning("Bluetooth MFi is iOS only; using Bluetooth LE", category: .connection)
+        return BLEManager()
+        #endif
+    }
+
     /// Switches the active connection type (between Bluetooth and Wi-Fi).
     ///
     /// - Parameter connectionType: The new desired connection type.
@@ -253,6 +341,8 @@ public class OBDService: ObservableObject, OBDServiceDelegate, @unchecked Sendab
             #else
             elm327 = ELM327(comm: MacSerialManager())
             #endif
+        case .bluetoothMFi:
+            elm327 = ELM327(comm: Self.makeMFiTransport())
         }
         elm327.obdDelegate = self
     }
@@ -323,7 +413,15 @@ public class OBDService: ObservableObject, OBDServiceDelegate, @unchecked Sendab
     public func sendCommand(_ command: OBDCommand) async throws -> Result<DecodeResult, DecodeError> {
         do {
             let response = try await sendCommandInternal(command.properties.command, retries: 3)
-            guard let responseData = try elm327.canProtocol?.parse(response).first?.data else {
+            guard let messages = try elm327.canProtocol?.parse(response), !messages.isEmpty else {
+                return .failure(.noData)
+            }
+            // This is the app's per-PID live-sensor read path — on a two-ECU vehicle the
+            // old Dictionary-order `.first` picked a different module from one poll to
+            // the next, making values flicker between two sources. Prefer the response
+            // that echoes the requested PID, from the primary (lowest-address) ECM.
+            let pidEcho = UInt8(command.properties.command.dropFirst(2).prefix(2), radix: 16)
+            guard let responseData = preferredECUMessage(messages, pidEcho: pidEcho)?.data else {
                 return .failure(.noData)
             }
             return command.properties.decode(data: responseData.dropFirst())
@@ -339,6 +437,37 @@ public class OBDService: ObservableObject, OBDServiceDelegate, @unchecked Sendab
         await elm327.getSupportedPIDs()
     }
 
+    /// Mode 02 — the freeze frame: the snapshot of live values the ECU stored at the
+    /// moment an emissions DTC set. It stays stored (frame 00) until codes are cleared,
+    /// so this works for codes already in memory, not just ones that appear while
+    /// connected. Which DTC owns the stored frame is a separate read: Mode 01 PID 02
+    /// (`OBDCommand.Mode1.freezeDTC`).
+    ///
+    /// Request format is `02 <PID> <frame#>`; the response payload is laid out like the
+    /// Mode 01 equivalent with one extra frame-number byte after the PID echo, so each
+    /// PID's own Mode 01 decoder applies to the payload after dropping [PID][frame#].
+    /// PIDs the vehicle didn't capture answer NO DATA and are simply omitted.
+    public func requestFreezeFrame(_ pids: [OBDCommand.Mode1], frame: UInt8 = 0) async -> [OBDCommand.Mode1: MeasurementResult] {
+        var snapshot: [OBDCommand.Mode1: MeasurementResult] = [:]
+        for pid in pids {
+            let mode1Command = OBDCommand.mode1(pid)
+            let pidHex = String(mode1Command.properties.command.dropFirst(2))
+            let command = String(format: "02%@%02X", pidHex, frame)
+            guard let response = try? await elm327.sendCommand(command, retries: 1),
+                  let messages = try? elm327.canProtocol?.parse(response),
+                  let data = preferredECUMessage(messages, pidEcho: UInt8(pidHex, radix: 16))?.data,
+                  data.count > 2
+            else { continue }
+            // message.data has already dropped the mode echo (0x42); what remains is
+            // [PID echo][frame #][payload...] — the Mode 01 decoder wants just payload.
+            if case let .success(decoded) = mode1Command.properties.decode(data: data.dropFirst(2)),
+               let measurement = decoded.measurementResult {
+                snapshot[pid] = measurement
+            }
+        }
+        return snapshot
+    }
+
     ///  Scans for trouble codes and returns the result.
     ///  - Returns: The trouble codes found on the vehicle.
     ///  - Throws: Errors that might occur during the request process.
@@ -351,9 +480,9 @@ public class OBDService: ObservableObject, OBDServiceDelegate, @unchecked Sendab
     }
 
     /// Scans a specific ECU for DTCs using UDS Service $19 (readDTCByStatusMask).
-    public func scanForUDSDTCs(header: String) async throws -> [TroubleCode] {
+    public func scanForUDSDTCs(header: String, receiveFilter: String? = nil) async throws -> [TroubleCode] {
         do {
-            return try await elm327.scanForUDSDTCs(header: header)
+            return try await elm327.scanForUDSDTCs(header: header, receiveFilter: receiveFilter)
         } catch {
             throw OBDServiceError.scanFailed(underlyingError: error)
         }
@@ -488,6 +617,29 @@ public enum OBDServiceError: Error {
     case scanFailed(underlyingError: Error)
     case clearFailed(underlyingError: Error)
     case commandFailed(command: String, error: Error)
+}
+
+extension OBDServiceError: LocalizedError {
+    // Without this, every consumer's `.localizedDescription` produced the useless generic
+    // "OBDServiceError error N." — every case here wraps a real underlying transport/parse
+    // error (BLEManagerError, ELM327Error, ParserError, ...) that already describes itself
+    // properly; this was the one place in the chain that discarded it.
+    public var errorDescription: String? {
+        switch self {
+        case .noAdapterFound:
+            return "No OBD adapter found."
+        case .notConnectedToVehicle:
+            return "Connected to the adapter, but not to the vehicle."
+        case .adapterConnectionFailed(let underlying):
+            return "Adapter connection failed: \(underlying.localizedDescription)"
+        case .scanFailed(let underlying):
+            return "Trouble-code scan failed: \(underlying.localizedDescription)"
+        case .clearFailed(let underlying):
+            return "Clearing trouble codes failed: \(underlying.localizedDescription)"
+        case .commandFailed(let command, let underlying):
+            return "Command '\(command)' failed: \(underlying.localizedDescription)"
+        }
+    }
 }
 
 public struct MeasurementResult: Equatable {

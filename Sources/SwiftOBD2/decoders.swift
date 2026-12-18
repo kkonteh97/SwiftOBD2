@@ -17,21 +17,45 @@ public enum MeasurementUnit: String, Codable {
 }
 
 public struct Status: Codable, Hashable {
-    var MIL: Bool = false
+    // Only `dtcCount` was public before — MIL (the check-engine light itself) and the
+    // per-monitor readiness fields were unreachable from outside this module despite
+    // `Status` being public, silently blocking any consumer from building a "check
+    // engine / inspection readiness" feature on top of PID 0101.
+    public var MIL: Bool = false
     public var dtcCount: UInt8 = 0
-    var ignitionType: String = ""
+    public var ignitionType: String = ""
 
-    var misfireMonitoring = StatusTest()
-    var fuelSystemMonitoring = StatusTest()
-    var componentMonitoring = StatusTest()
+    public var misfireMonitoring = StatusTest()
+    public var fuelSystemMonitoring = StatusTest()
+    public var componentMonitoring = StatusTest()
+
+    // Bytes C (availability) and D (completion) of PID 0101 — 8 more monitors that were
+    // never decoded at all (the old decoder only looked at bytes A/B). Field names use
+    // spark-ignition (gasoline) semantics per SAE J1979 since that covers the vast
+    // majority of consumer vehicles; on a compression-ignition (diesel) vehicle the same
+    // 8 bit slots carry different real-world meaning, so a consuming app should relabel
+    // them using `ignitionType`.
+    public var catalystMonitoring = StatusTest()
+    public var heatedCatalystMonitoring = StatusTest()
+    public var evapSystemMonitoring = StatusTest()
+    public var secondaryAirSystemMonitoring = StatusTest()
+    public var auxInputMonitoring = StatusTest() // gasoline particulate filter, on GPF-equipped vehicles
+    public var oxygenSensorMonitoring = StatusTest()
+    public var oxygenSensorHeaterMonitoring = StatusTest()
+    public var egrOrVvtMonitoring = StatusTest()
+
+    // The fields above are public but the synthesized memberwise initializer is not, so
+    // without this a consumer could read a decoded `Status` and never build one — no
+    // previews, no test fixtures, no placeholder while a read is in flight.
+    public init() {}
 }
 
-struct StatusTest: Codable, Hashable {
-    var name: String = ""
-    var supported: Bool = false
-    var ready: Bool = false
+public struct StatusTest: Codable, Hashable {
+    public var name: String = ""
+    public var supported: Bool = false
+    public var ready: Bool = false
 
-    init(_ name: String = "", _ supported: Bool = false, _ ready: Bool = false) {
+    public init(_ name: String = "", _ supported: Bool = false, _ ready: Bool = false) {
         self.name = name
         self.supported = supported
         self.ready = ready
@@ -155,8 +179,14 @@ class UAS {
 }
 
 func twosComp(_ value: Int, length: Int) -> Int {
+    // `value` always arrives already masked to `length` bits (from `bytesToInt`, which
+    // only ever returns 0...2^length-1), so `value & mask` was a pure no-op — this could
+    // never actually produce a negative number. The top half of the range must fold back
+    // negative: e.g. for an 8-bit value, 0x80...0xFF (128...255) means -128...-1.
     let mask = (1 << length) - 1
-    return value & mask
+    let masked = value & mask
+    let signBit = 1 << (length - 1)
+    return masked >= signBit ? masked - (1 << length) : masked
 }
 
 private var uasIDS: [UInt8: UAS] = {
@@ -229,11 +259,20 @@ private var uasIDS: [UInt8: UAS] = {
     0xFE: UAS(signed: true, scale: 0.25, unit: Unit.Pascal)
 ]}()
 
-public enum DecodeError: Error {
+public enum DecodeError: Error, LocalizedError {
     case invalidData
     case noData
     case decodingFailed(reason: String)
     case unsupportedDecoder
+
+    public var errorDescription: String? {
+        switch self {
+        case .invalidData: return "Invalid data received for decoding."
+        case .noData: return "No data received."
+        case .decodingFailed(let reason): return "Decoding failed: \(reason)"
+        case .unsupportedDecoder: return "No decoder available for this command."
+        }
+    }
 }
 
 protocol Decoder {
@@ -499,10 +538,13 @@ struct EvapPressureDecoder: Decoder {
             return .failure(.invalidData)
         }
 
-        let a = twosComp(Int(bytes[0]), length: 8)
-        let b = twosComp(Int(bytes[1]), length: 8)
+        // ((A*256)+B)/4 is ONE signed 16-bit value, so the sign fold belongs to the pair,
+        // not to each byte: B is the unsigned low half. Sign-folding B on its own (harmless
+        // while twosComp was a no-op, real now that it isn't) subtracted a full 256 counts
+        // from every reading whose low byte happened to be >= 0x80.
+        let raw = twosComp((Int(bytes[0]) << 8) | Int(bytes[1]), length: 16)
 
-        let value = ((Double(a) * 256.0) + Double(b)) / 4.0
+        let value = Double(raw) / 4.0
         return .success((.measurementResult(MeasurementResult(value: value, unit: UnitPressure.kilopascals))))
     }
 }
@@ -770,6 +812,14 @@ struct StatusDecoder: Decoder {
         for (index, name) in baseTests.reversed().enumerated() {
             processBaseTest(name, index, bits, &output)
         }
+
+        // Bytes C/D — only when the response actually carries all 4 bytes (it always
+        // should per spec, but a non-compliant adapter/ECU truncating the reply must not
+        // crash on an out-of-bounds bit index).
+        if bits.binaryArray.count >= 32 {
+            decodeNonContinuousTests(bits, &output)
+        }
+
         return .success(.statusResult(output))
     }
 
@@ -785,6 +835,23 @@ struct StatusDecoder: Decoder {
         default:
             break
         }
+    }
+
+    /// Byte C (bits 16...23, C7 first) = availability, 1 = available. Byte D (bits
+    /// 24...31, D7 first) = completion, 0 = complete — same polarity as the 3 base tests
+    /// above, just at a different bit offset.
+    private func decodeNonContinuousTests(_ bits: BitArray, _ output: inout Status) {
+        func test(availBit: Int, completeBit: Int) -> StatusTest {
+            StatusTest("", bits.binaryArray[availBit] != 0, bits.binaryArray[completeBit] == 0)
+        }
+        output.catalystMonitoring = test(availBit: 23, completeBit: 31)           // C0 / D0
+        output.heatedCatalystMonitoring = test(availBit: 22, completeBit: 30)     // C1 / D1
+        output.evapSystemMonitoring = test(availBit: 21, completeBit: 29)         // C2 / D2
+        output.secondaryAirSystemMonitoring = test(availBit: 20, completeBit: 28) // C3 / D3
+        output.auxInputMonitoring = test(availBit: 19, completeBit: 27)           // C4 / D4
+        output.oxygenSensorMonitoring = test(availBit: 18, completeBit: 26)       // C5 / D5
+        output.oxygenSensorHeaterMonitoring = test(availBit: 17, completeBit: 25) // C6 / D6
+        output.egrOrVvtMonitoring = test(availBit: 16, completeBit: 24)           // C7 / D7
     }
 }
 
@@ -805,7 +872,8 @@ func parseDTC(_ data: Data) -> TroubleCode? {
     dtc += String(format: "%04X", (UInt16(first) & 0x3F) << 8 | UInt16(second)).dropFirst()
     // pull description from the DTCs array
 
-    return TroubleCode(code: dtc, description: codes[dtc] ?? "No description available.")
+    // Empty when the table has no name: the app shows no name line, not a placeholder (2026-11-28).
+    return TroubleCode(code: dtc, description: codes[dtc] ?? "")
 }
 
 public class Monitor {

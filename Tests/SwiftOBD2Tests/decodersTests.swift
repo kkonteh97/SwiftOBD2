@@ -199,7 +199,7 @@ final class decodersTests: XCTestCase {
 
     func testSingleDtc() {
         let tests = [Data([0x01, 0x04]): TroubleCode(code: "P0104", description: "Mass or Volume Air Flow Circuit Intermittent"),
-                     Data([0x41, 0x23]): TroubleCode(code: "C0123", description: "No description available."),
+                     Data([0x41, 0x23]): TroubleCode(code: "C0123", description: ""),
                      Data([0x01]): nil,
                      Data([0x01, 0x04, 0x00]): nil]
 
@@ -223,13 +223,13 @@ final class decodersTests: XCTestCase {
             Data([0x01, 0x04, 0x80, 0x03, 0x41, 0x23]):
                 [
                     TroubleCode(code: "P0104", description: "Mass or Volume Air Flow Circuit Intermittent"),
-                    TroubleCode(code: "B0003", description: "No description available."),
-                    TroubleCode(code: "C0123", description: "No description available."),
+                    TroubleCode(code: "B0003", description: ""),
+                    TroubleCode(code: "C0123", description: ""),
                 ],
             Data([0x01, 0x04, 0x80, 0x03, 0x41]):
                 [
                     TroubleCode(code: "P0104", description: "Mass or Volume Air Flow Circuit Intermittent"),
-                    TroubleCode(code: "B0003", description: "No description available."),
+                    TroubleCode(code: "B0003", description: ""),
                 ],
             Data([0x00, 0x00, 0x01, 0x04, 0x00, 0x00]):
                 [

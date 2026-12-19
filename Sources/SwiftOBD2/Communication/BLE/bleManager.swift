@@ -98,6 +98,9 @@ class BLEManager: NSObject, CommProtocol, BLEPeripheralManagerDelegate {
     // the attempt alive forever and the state machine stays .connecting,
     // failing every retry with .connectionInProgress.
     private var pendingConnectPeripheral: CBPeripheral?
+    /// A peripheral restored via `willRestoreState` while `centralManager.state != .poweredOn`,
+    /// waiting for `.poweredOn` before running `discoverServices`.
+    private var pendingRestoredPeripheral: CBPeripheral?
 
     deinit {
         // Clean up resources
@@ -122,6 +125,7 @@ class BLEManager: NSObject, CommProtocol, BLEPeripheralManagerDelegate {
         characteristicHandler = BLECharacteristicHandler(messageProcessor: messageProcessor)
         peripheralManager = BLEPeripheralManager(characteristicHandler: characteristicHandler)
         peripheralScanner = BLEPeripheralScanner()
+        peripheralManager.delegate = self
 
         characteristicHandler.onDeviceInfoUpdated = { [weak self] info in
             DispatchQueue.main.async {
@@ -203,7 +207,11 @@ class BLEManager: NSObject, CommProtocol, BLEPeripheralManagerDelegate {
     }
 
     func centralManagerDidPowerOn() {
-        // Scanning is initiated explicitly by the caller (Dongle tab / scanForDevices).
+        if let restored = pendingRestoredPeripheral {
+            pendingRestoredPeripheral = nil
+            obdInfo("Bluetooth restore: powered on, resuming \(restored.name ?? "Unnamed")", category: .bluetooth)
+            peripheralManager.setPeripheral(restored)
+        }
     }
 
     func didDiscover(_: CBCentralManager, peripheral: CBPeripheral, advertisementData: [String: Any], rssi: NSNumber) {
@@ -296,10 +304,16 @@ class BLEManager: NSObject, CommProtocol, BLEPeripheralManagerDelegate {
         if let connected = restored.first(where: { $0.state == .connected }) {
             obdInfo("Bluetooth restore: resuming \(connected.name ?? "Unnamed")", category: .bluetooth)
             pendingConnectPeripheral = nil
-            // Re-attaches the delegate and rediscovers services, exactly as didConnect
-            // does, so characteristics set up and the ELM327 session resumes through the
-            // existing path rather than a parallel one.
-            peripheralManager.setPeripheral(connected)
+            if centralManager.state == .poweredOn {
+                // Re-attaches the delegate and rediscovers services, exactly as didConnect
+                // does, so characteristics set up and the ELM327 session resumes through the
+                // existing path rather than a parallel one.
+                peripheralManager.setPeripheral(connected)
+            } else {
+                // willRestoreState runs before centralManagerDidUpdateState(.poweredOn);
+                // defer discoverServices until CoreBluetooth reports poweredOn.
+                pendingRestoredPeripheral = connected
+            }
             return
         }
 
@@ -356,6 +370,7 @@ class BLEManager: NSObject, CommProtocol, BLEPeripheralManagerDelegate {
             }
         }
 
+        peripheralManager.prepareForConnection(peripheral: targetPeripheral)
         connect(to: targetPeripheral)
 
         do {
@@ -363,21 +378,18 @@ class BLEManager: NSObject, CommProtocol, BLEPeripheralManagerDelegate {
         } catch {
             // CoreBluetooth's connect never times out on its own, so without this the
             // manager stays .connecting forever and every retry throws
-            // connectionInProgress. Clear peripheral state (which also resumes the
-            // pending setup continuation) and cancel the half-open connection.
-            pendingConnectPeripheral = nil
-            peripheralManager.reset()
-            centralManager.cancelPeripheralConnection(targetPeripheral)
-            // A cancelled attempt (caller tore the task down deliberately) lands
-            // .disconnected; a genuine failure lands .error — both recoverable
-            // starting points. Never stomp a .disconnected another path already
-            // reached (e.g. disconnectPeripheral during this attempt).
+            // connectionInProgress. Update connectionState *before* cancelling the link
+            // so didDisconnectPeripheral -> resetConfigure() on bleQueue cannot race and
+            // either swallow .error (losing obd_connect_failed) or get overwritten by it.
             let oldState = connectionState
             let newState: ConnectionState = error is CancellationError ? .disconnected : .error
             if oldState != .disconnected, oldState != newState {
                 connectionState = newState
                 OBDLogger.shared.logConnectionChange(from: oldState, to: newState)
             }
+            pendingConnectPeripheral = nil
+            peripheralManager.reset()
+            centralManager.cancelPeripheralConnection(targetPeripheral)
             throw error
         }
     }
@@ -515,6 +527,7 @@ class BLEManager: NSObject, CommProtocol, BLEPeripheralManagerDelegate {
 
     private func resetConfigure() {
         pendingConnectPeripheral = nil
+        pendingRestoredPeripheral = nil
         characteristicHandler.reset()
         messageProcessor.reset()
         peripheralManager.reset()
@@ -592,6 +605,7 @@ enum BLEManagerError: Error, CustomStringConvertible, LocalizedError {
     case unsupported
     case unauthorized
     case connectionInProgress
+    case noOBDService
 
     public var description: String {
         switch self {
@@ -625,6 +639,8 @@ enum BLEManagerError: Error, CustomStringConvertible, LocalizedError {
             return "Error: App not authorized to use Bluetooth Low Energy"
         case .connectionInProgress:
             return "Error: Connection already active or in progress. Please disconnect before attempting a new connection."
+        case .noOBDService:
+            return "This Bluetooth device is not an OBD adapter."
         }
     }
 

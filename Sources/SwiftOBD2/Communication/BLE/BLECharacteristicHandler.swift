@@ -29,6 +29,19 @@ class BLECharacteristicHandler {
     private(set) var deviceInfo: [String: String] = [:]
     var onDeviceInfoUpdated: (([String: String]) -> Void)?
 
+    private let writeQueueLock = NSLock()
+    private var pendingWithoutResponseWrites: [(Data, CBCharacteristic)] = []
+
+    var readCharacteristic: CBCharacteristic? {
+        ecuReadCharacteristic
+    }
+
+    var needsNotificationEnable: Bool {
+        guard let read = ecuReadCharacteristic else { return false }
+        let props = read.properties
+        return (props.contains(.notify) || props.contains(.indicate)) && !read.isNotifying
+    }
+
     var isReady: Bool {
         ecuReadCharacteristic != nil && ecuWriteCharacteristic != nil
     }
@@ -37,13 +50,49 @@ class BLECharacteristicHandler {
         self.messageProcessor = messageProcessor
     }
 
+    /// Chooses the BLE write type for an OBD characteristic from its advertised properties.
+    /// Vgate iCar Pro BLE (`18F0` / `2AF1`, `IOS-Vlink`) expects `.withoutResponse` when
+    /// advertised; other characteristics keep `.withResponse` when supported and fall back
+    /// to `.withoutResponse` if the peripheral only advertises write-without-response.
+    static func preferredWriteType(
+        for properties: CBCharacteristicProperties,
+        characteristicUUID: String
+    ) -> CBCharacteristicWriteType? {
+        let uuid = characteristicUUID.uppercased()
+        let supportsWith = properties.contains(.write)
+        let supportsWithout = properties.contains(.writeWithoutResponse)
+        guard supportsWith || supportsWithout else { return nil }
+        if uuid == "2AF1" {
+            return supportsWithout ? .withoutResponse : .withResponse
+        }
+        return supportsWith ? .withResponse : .withoutResponse
+    }
+
+    /// Splits an outbound command into BLE MTU-sized chunks (at least 20 bytes per chunk).
+    /// Handles empty `Data` and non-zero `startIndex` slices safely.
+    static func writeChunks(for data: Data, maxChunkLength: Int) -> [Data] {
+        guard !data.isEmpty else { return [] }
+        let limit = max(20, maxChunkLength)
+        guard data.count > limit else { return [Data(data)] }
+        var chunks: [Data] = []
+        chunks.reserveCapacity((data.count + limit - 1) / limit)
+        var offset = data.startIndex
+        while offset < data.endIndex {
+            let end = data.index(offset, offsetBy: limit, limitedBy: data.endIndex) ?? data.endIndex
+            chunks.append(Data(data[offset..<end]))
+            offset = end
+        }
+        return chunks
+    }
+
     func setupCharacteristics(_ characteristics: [CBCharacteristic], on peripheral: CBPeripheral) {
         for characteristic in characteristics {
             let uuid = characteristic.uuid.uuidString.uppercased()
+            let props = characteristic.properties
 
             // Device Information Service — read and store, don't treat as OBD channel
             if Self.deviceInfoLabels[uuid] != nil {
-                if characteristic.properties.contains(.read) {
+                if props.contains(.read) {
                     peripheral.readValue(for: characteristic)
                 }
                 continue
@@ -55,42 +104,51 @@ class BLECharacteristicHandler {
                 continue
             }
 
-            // OBD characteristics — subscribe to notify where supported
-            if characteristic.properties.contains(.notify) {
-                peripheral.setNotifyValue(true, for: characteristic)
-            }
-
             switch uuid {
             case "FFE1": // FFE0 service — single characteristic handles both read and write
-                if characteristic.properties.contains(.write) {
+                if Self.preferredWriteType(for: props, characteristicUUID: uuid) != nil {
                     ecuWriteCharacteristic = characteristic
                 }
-                if characteristic.properties.contains(.read) || characteristic.properties.contains(.notify) {
+                if props.contains(.read) || props.contains(.notify) || props.contains(.indicate) {
                     ecuReadCharacteristic = characteristic
+                    subscribeIfSupported(characteristic, on: peripheral)
                 }
 
             case "FFF1": // FFF0 service — notify (read)
-                if characteristic.properties.contains(.read) || characteristic.properties.contains(.notify) {
+                if props.contains(.read) || props.contains(.notify) || props.contains(.indicate) {
                     ecuReadCharacteristic = characteristic
+                    subscribeIfSupported(characteristic, on: peripheral)
                 }
 
             case "FFF2": // FFF0 service — write
-                if characteristic.properties.contains(.write) {
+                if Self.preferredWriteType(for: props, characteristicUUID: uuid) != nil {
                     ecuWriteCharacteristic = characteristic
                 }
 
             case "2AF0": // 18F0 service — read
-                ecuReadCharacteristic = characteristic
+                if props.contains(.read) || props.contains(.notify) || props.contains(.indicate) {
+                    ecuReadCharacteristic = characteristic
+                    subscribeIfSupported(characteristic, on: peripheral)
+                }
 
             case "2AF1": // 18F0 service — write
-                ecuWriteCharacteristic = characteristic
+                if Self.preferredWriteType(for: props, characteristicUUID: uuid) != nil {
+                    ecuWriteCharacteristic = characteristic
+                }
 
             default:
-                obdInfo("Unknown characteristic: \(uuid) — properties: \(characteristic.properties.rawValue)", category: .bluetooth)
+                obdInfo("Unknown characteristic: \(uuid) — properties: \(props.rawValue)", category: .bluetooth)
             }
         }
 
         obdInfo("Characteristics setup — Read: \(self.ecuReadCharacteristic != nil), Write: \(self.ecuWriteCharacteristic != nil)", category: .bluetooth)
+    }
+
+    private func subscribeIfSupported(_ characteristic: CBCharacteristic, on peripheral: CBPeripheral) {
+        let props = characteristic.properties
+        if props.contains(.notify) || props.contains(.indicate) {
+            peripheral.setNotifyValue(true, for: characteristic)
+        }
     }
 
     func discoverCharacteristics(for service: CBService, on peripheral: CBPeripheral) {
@@ -112,10 +170,42 @@ class BLECharacteristicHandler {
               let data = "\(command)\r".data(using: .ascii) else {
             throw BLEManagerError.missingPeripheralOrCharacteristic
         }
-        peripheral.writeValue(data, for: characteristic, type: .withResponse)
+        guard let writeType = Self.preferredWriteType(
+            for: characteristic.properties,
+            characteristicUUID: characteristic.uuid.uuidString
+        ) else {
+            throw BLEManagerError.missingPeripheralOrCharacteristic
+        }
+        let maxLength = peripheral.maximumWriteValueLength(for: writeType)
+        let chunks = Self.writeChunks(for: data, maxChunkLength: maxLength)
+        if writeType == .withoutResponse {
+            writeQueueLock.lock()
+            pendingWithoutResponseWrites.append(contentsOf: chunks.map { ($0, characteristic) })
+            writeQueueLock.unlock()
+            drainPendingWrites(on: peripheral)
+        } else {
+            for chunk in chunks {
+                peripheral.writeValue(chunk, for: characteristic, type: .withResponse)
+            }
+        }
         // Routed through OBDLogger so the consuming app's log-level preference
         // can silence this per-command line (a raw os.Logger call can't be gated).
         obdDebug("Sent command: \(command)", category: .communication)
+    }
+
+    /// Flushes queued `.withoutResponse` chunks while CoreBluetooth reports TX capacity,
+    /// resuming from `peripheralIsReady(toSendWriteWithoutResponse:)` under backpressure.
+    func drainPendingWrites(on peripheral: CBPeripheral) {
+        while peripheral.canSendWriteWithoutResponse {
+            writeQueueLock.lock()
+            guard !pendingWithoutResponseWrites.isEmpty else {
+                writeQueueLock.unlock()
+                return
+            }
+            let (chunk, characteristic) = pendingWithoutResponseWrites.removeFirst()
+            writeQueueLock.unlock()
+            peripheral.writeValue(chunk, for: characteristic, type: .withoutResponse)
+        }
     }
 
     func handleUpdatedValue(_ data: Data, from characteristic: CBCharacteristic) {
@@ -145,6 +235,9 @@ class BLECharacteristicHandler {
     }
 
     func reset() {
+        writeQueueLock.lock()
+        pendingWithoutResponseWrites.removeAll()
+        writeQueueLock.unlock()
         ecuReadCharacteristic = nil
         ecuWriteCharacteristic = nil
         deviceInfo = [:]

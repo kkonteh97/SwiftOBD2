@@ -142,6 +142,12 @@ public class OBDService: ObservableObject, OBDServiceDelegate, @unchecked Sendab
         elm327.obdDelegate = self
     }
 
+    init(elm327: ELM327, connectionType: ConnectionType = .bluetooth) {
+        self.connectionType = connectionType
+        self.elm327 = elm327
+        self.elm327.obdDelegate = self
+    }
+
     // MARK: - Connection Handling
 
     public func connectionStateChanged(state: ConnectionState) {
@@ -212,7 +218,17 @@ public class OBDService: ObservableObject, OBDServiceDelegate, @unchecked Sendab
     /// `0100` + a full command timeout. Repeating that doubles a wait the user is already
     /// sitting through and ends with the same answer — and because a consuming app may
     /// well retry on top of this one, a retry here is never as cheap as it looks.
-    static func isWorthRetrying(_ error: Error) -> Bool {
+    public static func isWorthRetrying(_ error: Error) -> Bool {
+        if let serviceError = error as? OBDServiceError {
+            switch serviceError {
+            case .noAdapterFound:
+                return false
+            case .adapterConnectionFailed(let underlying):
+                return isWorthRetrying(underlying)
+            default:
+                break
+            }
+        }
         if error is MFiAccessoryError {
             // No declared protocol, or iOS refused the session: the same again immediately.
             return false
@@ -224,6 +240,16 @@ public class OBDService: ObservableObject, OBDServiceDelegate, @unchecked Sendab
             // The user disconnected (or a newer connect replaced this one): retrying would start
             // the connection they just stopped.
             return false
+        }
+        if let bleError = error as? BLEManagerError {
+            switch bleError {
+            case .noOBDService, .unsupported, .unauthorized:
+                // Non-OBD Bluetooth device (TV remote, car stereo, phone) or OS-level block:
+                // retrying changes nothing and only duplicates failed-connect events.
+                return false
+            default:
+                break
+            }
         }
         guard let elmError = error as? ELM327Error else {
             // Transport-level errors (BLE/WiFi/serial) are the transient case this exists for.
@@ -258,6 +284,8 @@ public class OBDService: ObservableObject, OBDServiceDelegate, @unchecked Sendab
             obdInfo("Successfully connected to vehicle: \(vehicleInfo.vin ?? "Unknown")", category: .connection)
 
             return vehicleInfo
+        } catch is CancellationError {
+            throw CancellationError()
         } catch {
             let duration = CFAbsoluteTimeGetCurrent() - startTime
             OBDLogger.shared.logPerformance("Connection failed", duration: duration, success: false)
@@ -387,20 +415,37 @@ public class OBDService: ObservableObject, OBDServiceDelegate, @unchecked Sendab
         pidList.removeAll { $0 == pid }
     }
 
-    /// Sends an OBD2 command to the vehicle and returns the raw response.
-    /// - Parameter command: The OBD2 command to send.
-    /// - Returns: measurement result
+    /// Maximum PIDs bundled into a single mode-01 query. SAE J1979 caps a single
+    /// CAN request frame at 6 data bytes beyond the mode byte (7-byte payload minus
+    /// the mode byte); many ECUs answer `NO DATA` to the whole query if exceeded.
+    static let maxPIDsPerRequest = 6
+
+    /// Sends an OBD2 command to the vehicle and returns the decoded measurements.
+    /// Requests larger than `maxPIDsPerRequest` are split into 6-PID chunks and merged.
+    /// - Parameters:
+    ///   - commands: Mode 01 commands to poll.
+    ///   - unit: Output measurement unit system.
+    /// - Returns: Decoded measurements keyed by command.
     /// - Throws: Errors that might occur during the request process.
     public func requestPIDs(_ commands: [OBDCommand], unit: MeasurementUnit) async throws -> [OBDCommand: MeasurementResult] {
-        let response = try await sendCommandInternal("01" + commands.compactMap { $0.properties.command.dropFirst(2) }.joined(), retries: 10)
+        var results: [OBDCommand: MeasurementResult] = [:]
 
-        guard let responseData = try elm327.canProtocol?.parse(response).first?.data else { return [:] }
+        for chunk in commands.chunked(into: Self.maxPIDsPerRequest) {
+            let pidHexes = chunk.map { $0.properties.command.dropFirst(2) }.joined()
+            let response = try await sendCommandInternal("01" + pidHexes, retries: 10)
 
-        var batchedResponse = BatchedResponse(response: responseData, unit)
+            guard let messages = try elm327.canProtocol?.parse(response), !messages.isEmpty else {
+                continue
+            }
+            let firstPidEcho = chunk.first.flatMap { UInt8($0.properties.command.dropFirst(2).prefix(2), radix: 16) }
+            guard let responseData = preferredECUMessage(messages, pidEcho: firstPidEcho)?.data ?? messages.first?.data else {
+                continue
+            }
 
-        let results: [OBDCommand: MeasurementResult] = commands.reduce(into: [:]) { result, command in
-            let measurement = batchedResponse.extractValue(command)
-            result[command] = measurement
+            var batchedResponse = BatchedResponse(response: responseData, unit)
+            for command in chunk {
+                results[command] = batchedResponse.extractValue(command)
+            }
         }
 
         return results
@@ -686,4 +731,16 @@ public struct VINInfo: Codable, Hashable {
     public let ModelYear: String
     public let EngineCylinders: String
     public let Trim: String?
+}
+
+extension Array {
+    /// Splits into consecutive slices of at most `size` elements each.
+    /// Used by `OBDService.requestPIDs` to keep each Mode 01 query within SAE J1979's 6-PID CAN limit.
+    func chunked(into size: Int) -> [[Element]] {
+        guard !isEmpty else { return [] }
+        guard size > 0 else { return [self] }
+        return stride(from: 0, to: count, by: size).map {
+            Array(self[$0 ..< Swift.min($0 + size, count)])
+        }
+    }
 }

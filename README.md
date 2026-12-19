@@ -1,6 +1,6 @@
 ![EVMSwiftOBD2](Sources/Assets/Glossy%20EVMSwiftOBD2%20metallic%20wordmark.png)
 
-[![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](https://github.com/valexa/EVMSwiftOBD2/blob/main/LICENSE) [![PRs Welcome](https://img.shields.io/badge/PRs-welcome-brightgreen.svg)](http://makeapullrequest.com) ![Platform](https://img.shields.io/badge/platform-iOS%20%7C%20macOS-lightgrey) ![Swift Version](https://img.shields.io/badge/swift-5.7+-orange) ![iOS Version](https://img.shields.io/badge/iOS-14.0+-blue) ![macOS Version](https://img.shields.io/badge/macOS-12.0+-blue)
+[![Version](https://img.shields.io/github/v/tag/valexa/EVMSwiftOBD2?sort=semver&label=version)](https://github.com/valexa/EVMSwiftOBD2/releases) [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](https://github.com/valexa/EVMSwiftOBD2/blob/main/LICENSE) [![PRs Welcome](https://img.shields.io/badge/PRs-welcome-brightgreen.svg)](http://makeapullrequest.com) ![Platform](https://img.shields.io/badge/platform-iOS%20%7C%20macOS-lightgrey) ![Swift Version](https://img.shields.io/badge/swift-5.7+-orange) ![iOS Version](https://img.shields.io/badge/iOS-14.0+-blue) ![macOS Version](https://img.shields.io/badge/macOS-12.0+-blue)
 
 [![GitHub stars](https://img.shields.io/github/stars/valexa/EVMSwiftOBD2?style=social)](https://github.com/valexa/EVMSwiftOBD2/stargazers) [![GitHub forks](https://img.shields.io/github/forks/valexa/EVMSwiftOBD2?style=social)](https://github.com/valexa/EVMSwiftOBD2/network/members) [![GitHub contributors](https://img.shields.io/github/contributors/valexa/EVMSwiftOBD2)](https://github.com/valexa/EVMSwiftOBD2/graphs/contributors) [![GitHub last commit](https://img.shields.io/github/last-commit/valexa/EVMSwiftOBD2)](https://github.com/valexa/EVMSwiftOBD2/commits/main)
 
@@ -44,7 +44,7 @@ print("RPM: \(readings[.mode1(.rpm)]?.value ?? 0)")
 
 ```swift
 dependencies: [
-    .package(url: "https://github.com/valexa/EVMSwiftOBD2.git", branch: "main")
+    .package(url: "https://github.com/valexa/EVMSwiftOBD2.git", from: "1.0.0")
 ]
 ```
 
@@ -77,6 +77,8 @@ Then add `"SwiftOBD2"` to your target's dependencies. Use `branch: "develop"` if
 - `OBDServiceError` conforms to `LocalizedError` so underlying transport and protocol errors surface readable descriptions.
 
 ### Apple MFi Bluetooth Classic Transport (iOS)
+
+![iOS ExternalAccessory MFi](https://img.shields.io/badge/iOS-ExternalAccessory%20MFi-black)
 
 `ConnectionType.bluetoothMFi` connects to MFi-certified Bluetooth Classic adapters (such as OBDLink MX+ and vLinker FS/MS) through `ExternalAccessory`:
 
@@ -357,8 +359,6 @@ Distributed under the MIT License. See [LICENSE](https://github.com/valexa/EVMSw
 - **Star this repository** if EVMSwiftOBD2 helps your project.
 - **Share adapter test reports** or start a topic in [Discussions](https://github.com/valexa/EVMSwiftOBD2/discussions).
 - **Contribute code** via pull requests.
-
-[![Star History Chart](https://api.star-history.com/svg?repos=valexa/EVMSwiftOBD2&type=Date)](https://star-history.com/#valexa/EVMSwiftOBD2&Date)
 
 ### Related Projects
 
